@@ -67,6 +67,20 @@ model = model.to(DEVICE)
 model.eval()
 print("Model loaded successfully.")
 
+# Leaf gate: decides whether the photo shows a leaf at all
+GATE_W = None
+GATE_B = 0.0
+GATE_THRESHOLD = 0.0
+if os.path.exists("leaf_gate.json"):
+    with open("leaf_gate.json", "r", encoding="utf-8") as _gate_file:
+        _gate = json.load(_gate_file)
+    GATE_W = torch.tensor(_gate["weights"], dtype=torch.float32).to(DEVICE)
+    GATE_B = float(_gate["bias"])
+    GATE_THRESHOLD = float(_gate["threshold"])
+    print("Leaf gate loaded.")
+else:
+    print("WARNING: leaf_gate.json not found - the leaf check is switched off.")
+
 IMAGENET_MEAN = [0.485, 0.456, 0.406]
 IMAGENET_STD = [0.229, 0.224, 0.225]
 
@@ -157,8 +171,18 @@ async def predict(file: UploadFile = File(...)):
         views = torch.cat(
             [input_tensor, input_tensor.flip(3), zoomed, zoomed.flip(3)], dim=0
         )
-        probs = torch.softmax(model(views), dim=1).mean(dim=0, keepdim=True)
+        # Same steps as model(views), written out so the features can also feed the leaf check
+        feats = torch.nn.functional.adaptive_avg_pool2d(model.features(views), 1).flatten(1)
+        if GATE_W is not None:
+            leaf_score = torch.sigmoid(feats[0] @ GATE_W + GATE_B).item()
+        else:
+            leaf_score = 1.0
+        probs = torch.softmax(model.classifier(feats), dim=1).mean(dim=0, keepdim=True)
         confidence, pred_idx = torch.max(probs, dim=1)
+
+    # Stop early if the photo does not look like a leaf
+    if leaf_score < GATE_THRESHOLD:
+        raise HTTPException(status_code=422, detail="not_a_leaf")
 
     predicted_class = CLASS_NAMES[pred_idx.item()]
     confidence_value = round(confidence.item() * 100, 2)
